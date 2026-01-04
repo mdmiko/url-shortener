@@ -1,6 +1,6 @@
 <?php
 // --- CONFIGURATION START ---
-$configured = false;
+$configured = true;
 $dbType = 'sqlite'; // Database type: 'sqlite', 'mysql', or 'pgsql'
 $dbHost = 'localhost';
 $dbName = 'url_shortener';
@@ -25,7 +25,7 @@ $apiEnabled = true;
 $apiAllowedUserAgents = 'google,Sheets,googlebot,Mozilla'; // Default allowed user agents
 $apiAllowedIPs = ''; // Comma separated IPs, empty means all IPs allowed
 $apiTokenExpiry = 3600; // Token lifetime in seconds (default 1 hour)
-$apiAuthType = 'paseto'; // Authentication Type: 'api_key', 'jwt', 'paseto'
+$apiAuthType = 'auto'; // Authentication Type: 'api_key', 'jwt', 'paseto', 'auto' (detect)
 $apiSecret = 'c31a3c76e2ce13729fe135c73e595e07ce374d97a466736c98ef6b0ab617dc8b'; // Secret key for JWT/PASETO
 // --- CONFIGURATION END ---
 
@@ -190,6 +190,7 @@ function getTranslations() {
             'your_api_key' => 'Your Personal API Key',
             'confirm_regen_key' => 'Are you sure you want to regenerate your API Key? All your old static links will stop working!',
             'regen_key_btn' => 'Regenerate API Key',
+            'api_auth_auto' => 'Auto (Detect)',
             'global_api_settings' => 'Global API Restrictions',
             'example_token_url' => 'Usage URL (Dynamic Token)',
             'example_session_url' => 'Usage URL (Active Session)',
@@ -272,6 +273,7 @@ function getTranslations() {
             'your_api_key' => 'Kunci API Pribadi Anda',
             'confirm_regen_key' => 'Yakin ingin meregenerasi kunci API Anda? Semua link statis lama Anda tidak akan berfungsi lagi!',
             'regen_key_btn' => 'Regenerasi Kunci API',
+            'api_auth_auto' => 'Auto (Deteksi)',
             'global_api_settings' => 'Pembatasan API Global',
             'example_token_url' => 'URL Siap Pakai (Token Dinamis)',
             'example_session_url' => 'URL Siap Pakai (Sesi Aktif)',
@@ -1405,6 +1407,20 @@ function handleApiRequest() {
             $decoded = SimpleJWT::decode($bearerToken, $apiSecret);
         } elseif ($apiAuthType === 'paseto') {
             $decoded = SimplePaseto::decode($bearerToken, $apiSecret);
+        } elseif ($apiAuthType === 'auto') {
+            // Auto detection: Check prefix for PASETO, otherwise try JWT
+            if (strpos($bearerToken, 'v2.local.') === 0) {
+                $decoded = SimplePaseto::decode($bearerToken, $apiSecret);
+            } else {
+                $decoded = SimpleJWT::decode($bearerToken, $apiSecret);
+            }
+            
+            // Fallback: Check if it's a raw API Key passed as Bearer
+            if (!$decoded) {
+                 $stmt = $pdo->prepare("SELECT * FROM users WHERE api_key = ?");
+                 $stmt->execute([$bearerToken]);
+                 $user = $stmt->fetch();
+            }
         } else {
              jsonResponse(400, "Bearer token not supported in '$apiAuthType' mode.");
         }
@@ -1600,10 +1616,11 @@ if ($uri === BASE_PATH . '/api') {
     
     // Auth Type Selection
     echo "<div class='field'><label class='label'>Authentication Type</label><div class='control'><div class='select is-fullwidth'><select name='api_auth_type'>";
+    echo "<option value='auto'" . ($apiAuthType === 'auto' ? ' selected' : '') . ">" . __('api_auth_auto') . "</option>";
     echo "<option value='api_key'" . ($apiAuthType === 'api_key' ? ' selected' : '') . ">API Key (Legacy)</option>";
     echo "<option value='jwt'" . ($apiAuthType === 'jwt' ? ' selected' : '') . ">JWT (JSON Web Token)</option>";
     echo "<option value='paseto'" . ($apiAuthType === 'paseto' ? ' selected' : '') . ">PASETO (v2.local)</option>";
-    echo "</select></div></div><p class='help'>Select authentication method for API endpoints.</p></div>";
+    echo "</select></div></div><p class='help'>Select authentication method for API endpoints. 'Auto' allows all methods simultaneously.</p></div>";
 
     echo "<div class='field'><label class='label'>" . __('api_allowed_ua') . "</label><div class='control'><input class='input' type='text' name='api_allowed_ua' value='$apiAllowedUserAgents'></div><p class='help'>Comma separated.</p></div>";
     echo "<div class='field'><label class='label'>" . __('api_allowed_ips') . "</label><div class='control'><input class='input' type='text' name='api_allowed_ips' value='$apiAllowedIPs'></div><p class='help'>Comma separated (empty for all).</p></div>";
@@ -1626,23 +1643,58 @@ if ($uri === BASE_PATH . '/api') {
     // Example URL Section (Updated for JWT/PASETO)
     $baseUrl = getBaseUrl();
     
-    if ($apiAuthType === 'jwt' || $apiAuthType === 'paseto') {
-        // Generate example token
+    if ($apiAuthType === 'jwt' || $apiAuthType === 'paseto' || $apiAuthType === 'auto') {
+        // Generate example tokens
         $payload = ['sub' => $_SESSION['user_id'], 'name' => $_SESSION['username']];
-        if ($apiAuthType === 'jwt') {
-            $exampleToken = SimpleJWT::encode($payload, $apiSecret);
-        } else {
-            $exampleToken = SimplePaseto::encode($payload, $apiSecret);
-        }
+        $pasetoToken = SimplePaseto::encode($payload, $apiSecret);
+        $jwtToken = SimpleJWT::encode($payload, $apiSecret);
         
-        echo "<div class='box'><h3 class='title is-5'>API Usage Example (" . strtoupper($apiAuthType) . ")</h3>";
-        echo "<label class='label is-small'>Example Token</label>";
-        echo "<div class='field has-addons'><div class='control is-expanded'><input class='input is-small' id='exampleToken' value='$exampleToken' readonly></div>";
-        echo "<div class='control'><button class='button is-small is-info' onclick='copyToClipboard(document.getElementById(\"exampleToken\").value)'>Copy</button></div></div>";
+        $currentAuthTitle = ($apiAuthType === 'auto') ? 'Multi-Auth' : strtoupper($apiAuthType);
+        echo "<div class='box'><h3 class='title is-5'>API Usage Example ($currentAuthTitle)</h3>";
         
+        echo "<div class='tabs is-small is-boxed'>
+                <ul>
+                    <li class='is-active' id='tab-paseto'><a onclick='switchApiTab(\"paseto\")'>PASETO</a></li>
+                    <li id='tab-jwt'><a onclick='switchApiTab(\"jwt\")'>JWT</a></li>
+                    <li id='tab-apikey'><a onclick='switchApiTab(\"apikey\")'>API Key</a></li>
+                </ul>
+              </div>";
+
+        // PASETO Content
+        echo "<div id='content-paseto' class='api-example-content'>";
+        echo "<label class='label is-small'>Example PASETO Token</label>";
+        echo "<div class='field has-addons'><div class='control is-expanded'><input class='input is-small' id='tokenPaseto' value='$pasetoToken' readonly></div>";
+        echo "<div class='control'><button class='button is-small is-info' onclick='copyToClipboard(document.getElementById(\"tokenPaseto\").value)'>Copy</button></div></div>";
         echo "<label class='label is-small mt-3'>CURL Example</label>";
-        $curlExample = "curl -X POST '" . $baseUrl . BASE_PATH . "/api/shorten?longurl=https://google.com' -H 'Authorization: Bearer $exampleToken'";
-        echo "<div class='field'><div class='control'><textarea class='textarea is-small' readonly rows='2'>$curlExample</textarea></div></div>";
+        echo "<div class='field'><div class='control'><textarea class='textarea is-small' readonly rows='2'>curl -X POST '" . $baseUrl . BASE_PATH . "/api/shorten?longurl=https://google.com' -H 'Authorization: Bearer $pasetoToken'</textarea></div></div>";
+        echo "</div>";
+
+        // JWT Content
+        echo "<div id='content-jwt' class='api-example-content' style='display:none;'>";
+        echo "<label class='label is-small'>Example JWT Token</label>";
+        echo "<div class='field has-addons'><div class='control is-expanded'><input class='input is-small' id='tokenJwt' value='$jwtToken' readonly></div>";
+        echo "<div class='control'><button class='button is-small is-info' onclick='copyToClipboard(document.getElementById(\"tokenJwt\").value)'>Copy</button></div></div>";
+        echo "<label class='label is-small mt-3'>CURL Example</label>";
+        echo "<div class='field'><div class='control'><textarea class='textarea is-small' readonly rows='2'>curl -X POST '" . $baseUrl . BASE_PATH . "/api/shorten?longurl=https://google.com' -H 'Authorization: Bearer $jwtToken'</textarea></div></div>";
+        echo "</div>";
+
+        // API Key Content
+        echo "<div id='content-apikey' class='api-example-content' style='display:none;'>";
+        echo "<label class='label is-small'>Raw API Key</label>";
+        echo "<div class='field has-addons'><div class='control is-expanded'><input class='input is-small' id='tokenApiKey' value='$currentUserKey' readonly></div>";
+        echo "<div class='control'><button class='button is-small is-info' onclick='copyToClipboard(document.getElementById(\"tokenApiKey\").value)'>Copy</button></div></div>";
+        echo "<label class='label is-small mt-3'>CURL Example (Bearer)</label>";
+        echo "<div class='field'><div class='control'><textarea class='textarea is-small' readonly rows='2'>curl -X POST '" . $baseUrl . BASE_PATH . "/api/shorten?longurl=https://google.com' -H 'Authorization: Bearer $currentUserKey'</textarea></div></div>";
+        echo "</div>";
+
+        echo "<script>
+        function switchApiTab(type) {
+            document.querySelectorAll('.api-example-content').forEach(e => e.style.display = 'none');
+            document.querySelectorAll('.tabs li').forEach(e => e.classList.remove('is-active'));
+            document.getElementById('content-' + type).style.display = 'block';
+            document.getElementById('tab-' + type).classList.add('is-active');
+        }
+        </script>";
         echo "</div>";
     } else {
         // Legacy API Key examples
@@ -2754,281 +2806,4 @@ $fallbackUrl = sprintf("%s/admin", defined('BASE_PATH') ? BASE_PATH : '');
 header("Location: $fallbackUrl");
 exit;
 
-// --- TRANSLATIONS ---
-if (!function_exists('getTranslations')) {
-function getTranslations() {
-    return [
-        'en' => [
-            'setup_wizard' => 'Setup Wizard',
-            'setup_config' => 'Initial Configuration Setup',
-            'select_theme' => 'Select Theme',
-            'db_type' => 'Database Type',
-            'sqlite_opt' => 'SQLite (No Setup)',
-            'mysql_opt' => 'MySQL / MariaDB',
-            'db_host' => 'Database Host',
-            'db_name' => 'Database Name',
-            'db_user' => 'Database User',
-            'db_pass' => 'Database Password',
-            'save_install' => 'Save & Install',
-            'login' => 'Login',
-            'username' => 'Username',
-            'password' => 'Password',
-            'login_btn' => 'Login',
-            'register' => 'Register',
-            'change_pass' => 'Change Password',
-            'new_pass' => 'New Password',
-            'confirm_pass' => 'Confirm Password',
-            'save_pass' => 'Save Password',
-            'save_settings' => 'Save Settings',
-            'must_change_pass' => 'You must change the default password.',
-            'logout' => 'Logout',
-            'hello' => 'Hello',
-            'dashboard' => 'Dashboard',
-            'manage_users' => 'Manage Users',
-            'create_url' => 'Create Short URL',
-            'long_url_ph' => 'Enter Long URL (https://...)',
-            'short_code_ph' => 'Custom Code (Optional)',
-            'shorten_btn' => 'Shorten',
-            'history' => 'URL History',
-            'search_ph' => 'Search original URL or short code...',
-            'original_url' => 'Original URL',
-            'short_url' => 'Short URL',
-            'actions' => 'Actions',
-            'stats' => 'Statistics',
-            'edit' => 'Edit',
-            'copy' => 'Copy',
-            'delete' => 'Delete',
-            'qr_code' => 'QR Code',
-            'prev' => 'Previous',
-            'next' => 'Next',
-            'page' => 'Page',
-            'total_clicks' => 'Total Clicks',
-            'unique_clicks' => 'Unique Clicks',
-            'top_country' => 'Top Country',
-            'top_device' => 'Top Device',
-            'click_trend' => 'Click Trend (Daily)',
-            'traffic_source' => 'Traffic Source',
-            'location' => 'Location',
-            'os' => 'Operating System',
-            'browser' => 'Browser',
-            'visit_history' => 'Visit History (Last 50)',
-            'time' => 'Time',
-            'ip' => 'IP',
-            'add_user' => 'Add User',
-            'back_dashboard' => 'Back to Dashboard',
-            'role_admin' => 'Admin',
-            'active' => 'Active',
-            'force_pass' => 'Must Change Pass',
-            'reset_pass' => 'Reset Pass',
-            'promote_admin' => 'Promote to Admin',
-            'demote_admin' => 'Demote Admin',
-            'confirm_delete' => 'Are you sure you want to delete?',
-            'confirm_promote' => 'Make this user an admin?',
-            'confirm_demote' => 'Revoke admin access?',
-            'error_404' => '404 Not Found',
-            'url_not_found' => 'URL Not Found',
-            'link_invalid' => 'Sorry, the link is invalid or has been deleted.',
-            'back_home' => 'Back to Home',
-            'success_created' => 'URL successfully created:',
-            'error_code_used' => 'Short code already used.',
-            'error_invalid_url' => 'Invalid URL.',
-            'error_csrf' => 'CSRF validation failed. Please refresh.',
-            'error_db' => 'Database Connection Failed',
-            'msg_cop_success' => 'Link copied to clipboard:',
-            'msg_pass_mismatch' => 'Passwords do not match.',
-            'msg_pass_short' => 'Password must be at least 6 characters.',
-            'msg_user_deleted' => 'User deleted successfully.',
-            'msg_pass_reset' => 'Password reset successfully. User must change it on login.',
-            'msg_promoted' => 'User promoted to Admin.',
-            'msg_demoted' => 'Admin access revoked.',
-            'msg_username_taken' => 'Username already taken.',
-            'msg_register_fail' => 'Registration failed.',
-            'msg_user_created' => 'User created successfully.',
-            'id_col' => 'ID',
-            'status_col' => 'Status',
-            'confirm_delete_user' => 'Delete this user?',
-            'min_6_chars' => 'Minimum 6 characters',
-            'cant_demote_self' => 'Cannot demote yourself.',
-            'error_title' => 'Error',
-            'stats_title' => 'Link Statistics',
-            'target' => 'Target',
-            'total_clicks' => 'Total Clicks',
-            'unique_clicks' => 'Unique Clicks',
-            'top_country' => 'Top Country',
-            'main_device' => 'Main Device',
-            'click_trend' => 'Click Trend (Daily)',
-            'traffic_source' => 'Traffic Source',
-            'location_country' => 'Location (Country)',
-            'operating_system' => 'Operating System',
-            'browser' => 'Browser',
-            'visit_history' => 'Visit History (Last 50)',
-            'time' => 'Time',
-            'location' => 'Location',
-            'source' => 'Source',
-            'visitors' => 'Visitors',
-            'click_count' => 'Click Count',
-            'download_qr' => 'Download QR',
-            'link_copied' => 'Link copied successfully',
-            'copy_failed' => 'Failed to copy',
-            'reset' => 'Reset',
-            'register' => 'Register',
-            'register_btn' => 'Register',
-            'have_account' => 'Already have an account?',
-            'username_col' => 'Username',
-            'action_col' => 'Actions',
-            'api_title' => 'API Settings',
-            'api_enabled' => 'Enable API',
-            'api_secret' => 'API Secret Key',
-            'api_allowed_ua' => 'Allowed User Agents',
-            'api_allowed_ips' => 'Allowed IP Whitelist',
-            'api_expiry' => 'Token Expiry (seconds)',
-            'api_usage_url' => 'Example API URL',
-            'api_test' => 'Test API',
-            'api_manage' => 'Manage API',
-            'your_api_key' => 'Your Personal API Key',
-            'confirm_regen_key' => 'Are you sure you want to regenerate your API key? All your existing static links will stop working!',
-            'regen_key_btn' => 'Regenerate API Key',
-            'global_api_settings' => 'Global API Restrictions',
-            'example_token_url' => 'Ready-to-use URL (Dynamic Token)',
-            'example_session_url' => 'Ready-to-use URL (Session Only)',
-            'session_url_help' => 'This link only works while you are logged in to this browser.'
-        ],
-        'id' => [
-            'setup_wizard' => 'Setup Wizard',
-            'setup_config' => 'Setup Konfigurasi Awal',
-            'select_theme' => 'Pilih Tema',
-            'db_type' => 'Jenis Database',
-            'sqlite_opt' => 'SQLite (Tanpa Setup)',
-            'mysql_opt' => 'MySQL / MariaDB',
-            'db_host' => 'Database Host',
-            'db_name' => 'Nama Database',
-            'db_user' => 'Database User',
-            'db_pass' => 'Database Password',
-            'save_install' => 'Simpan & Install',
-            'login' => 'Masuk',
-            'username' => 'Username',
-            'password' => 'Password',
-            'login_btn' => 'Masuk',
-            'register' => 'Daftar',
-            'change_pass' => 'Ganti Password',
-            'new_pass' => 'Password Baru',
-            'confirm_pass' => 'Konfirmasi Password',
-            'save_pass' => 'Simpan Password',
-            'save_settings' => 'Simpan Pengaturan',
-            'must_change_pass' => 'Anda harus mengganti password default.',
-            'logout' => 'Keluar',
-            'hello' => 'Halo',
-            'dashboard' => 'Dashboard',
-            'manage_users' => 'Kelola User',
-            'create_url' => 'Buat URL Pendek',
-            'long_url_ph' => 'Masukkan URL Panjang (https://...)',
-            'short_code_ph' => 'Kode Unik (Ops)',
-            'shorten_btn' => 'Pendekkan',
-            'history' => 'Riwayat URL',
-            'search_ph' => 'Cari URL asli atau kode pendek...',
-            'original_url' => 'URL Asli',
-            'short_url' => 'URL Pendek',
-            'actions' => 'Aksi',
-            'stats' => 'Statistik',
-            'edit' => 'Edit',
-            'copy' => 'Salin',
-            'delete' => 'Hapus',
-            'qr_code' => 'QR Code',
-            'prev' => 'Sebelumnya',
-            'next' => 'Berikutnya',
-            'page' => 'Halaman',
-            'total_clicks' => 'Total Klik',
-            'unique_clicks' => 'Klik Unik',
-            'top_country' => 'Negara Teratas',
-            'top_device' => 'Perangkat Utama',
-            'click_trend' => 'Tren Klik (Harian)',
-            'traffic_source' => 'Sumber Trafik',
-            'location' => 'Lokasi',
-            'os' => 'Sistem Operasi',
-            'browser' => 'Browser',
-            'visit_history' => 'Riwayat Kunjungan (Terakhir 50)',
-            'time' => 'Waktu',
-            'ip' => 'IP',
-            'add_user' => 'Tambah User',
-            'back_dashboard' => 'Kembali ke Dashboard',
-            'role_admin' => 'Admin',
-            'active' => 'Aktif',
-            'force_pass' => 'Wajib Ganti Pass',
-            'reset_pass' => 'Reset Pass',
-            'promote_admin' => 'Jadikan Admin',
-            'demote_admin' => 'Cabut Admin',
-            'confirm_delete' => 'Yakin ingin menghapus?',
-            'confirm_promote' => 'Jadikan user ini admin?',
-            'confirm_demote' => 'Cabut akses admin user ini?',
-            'error_404' => '404 Tidak Ditemukan',
-            'url_not_found' => 'URL Tidak Ditemukan',
-            'link_invalid' => 'Maaf, link yang Anda tuju tidak valid atau sudah dihapus.',
-            'back_home' => 'Kembali ke Beranda',
-            'success_created' => 'URL berhasil dibuat:',
-            'error_code_used' => 'Kode pendek sudah digunakan.',
-            'error_invalid_url' => 'URL tidak valid.',
-            'error_csrf' => 'Validasi CSRF gagal. Silakan refresh halaman.',
-            'error_db' => 'Gagal Koneksi Database',
-            'msg_cop_success' => 'Link berhasil disalin:',
-            'msg_pass_mismatch' => 'Password tidak cocok.',
-            'msg_pass_short' => 'Password minimal 6 karakter.',
-            'msg_user_deleted' => 'User berhasil dihapus.',
-            'msg_pass_reset' => 'Password user berhasil direset. User wajib menggantinya saat login.',
-            'msg_promoted' => 'User berhasil dijadikan Admin.',
-            'msg_demoted' => 'Akses Admin user dicabut.',
-            'msg_username_taken' => 'Username sudah digunakan.',
-            'msg_register_fail' => 'Gagal mendaftar.',
-            'msg_user_created' => 'User berhasil dibuat.',
-            'id_col' => 'ID',
-            'status_col' => 'Status',
-            'confirm_delete_user' => 'Hapus user ini?',
-            'min_6_chars' => 'Minimal 6 karakter',
-            'cant_demote_self' => 'Tidak dapat mencabut akses admin sendiri.',
-            'error_title' => 'Galat',
-            'stats_title' => 'Statistik Link',
-            'target' => 'Target',
-            'total_clicks' => 'Total Klik',
-            'unique_clicks' => 'Klik Unik',
-            'top_country' => 'Negara Teratas',
-            'main_device' => 'Perangkat Utama',
-            'click_trend' => 'Tren Klik (Harian)',
-            'traffic_source' => 'Sumber Trafik',
-            'location_country' => 'Lokasi (Negara)',
-            'operating_system' => 'Sistem Operasi',
-            'browser' => 'Browser',
-            'visit_history' => 'Riwayat Kunjungan (Terakhir 50)',
-            'time' => 'Waktu',
-            'location' => 'Lokasi',
-            'source' => 'Sumber',
-            'visitors' => 'Pengunjung',
-            'click_count' => 'Jumlah Klik',
-            'download_qr' => 'Download QR',
-            'link_copied' => 'Link berhasil disalin',
-            'copy_failed' => 'Gagal menyalin',
-            'reset' => 'Reset',
-            'register' => 'Registrasi',
-            'register_btn' => 'Daftar',
-            'have_account' => 'Sudah punya akun?',
-            'username_col' => 'Username',
-            'action_col' => 'Aksi',
-            'api_title' => 'Pengaturan API',
-            'api_enabled' => 'Aktifkan API',
-            'api_secret' => 'Kunci Rahasia API',
-            'api_allowed_ua' => 'User Agent yang Diizinkan',
-            'api_allowed_ips' => 'IP Whitelist yang Diizinkan',
-            'api_expiry' => 'Masa Berlaku Token (detik)',
-            'api_usage_url' => 'Contoh URL API',
-            'api_test' => 'Test API',
-            'api_manage' => 'Kelola API',
-            'your_api_key' => 'Kunci API Pribadi Anda',
-            'confirm_regen_key' => 'Yakin ingin meregenerasi kunci API Anda? Semua link statis lama Anda tidak akan berfungsi lagi!',
-            'regen_key_btn' => 'Regenerasi Kunci API',
-            'global_api_settings' => 'Pembatasan API Global',
-            'example_token_url' => 'URL Siap Pakai (Token Dinamis)',
-            'example_session_url' => 'URL Siap Pakai (Sesi Aktif)',
-            'session_url_help' => 'Link ini hanya berfungsi selama Anda login di browser ini.'
-        ]
-    ];
-}
-}
 
