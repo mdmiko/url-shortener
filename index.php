@@ -528,11 +528,11 @@ if (!$configured) {
                 }
             } elseif ($type === 'mssql') {
                 $portStr = $port ?: '1433';
-                $dsn = "sqlsrv:Server=$host,$portStr;Database=$name";
+                $dsn = "sqlsrv:Server=$host,$portStr;Database=$name;TrustServerCertificate=true";
                 try {
                     $pdoTest = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
                 } catch (PDOException $e) {
-                    $dsnNoDb = "sqlsrv:Server=$host,$portStr";
+                    $dsnNoDb = "sqlsrv:Server=$host,$portStr;TrustServerCertificate=true";
                     $pdoTest = new PDO($dsnNoDb, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
                     $pdoTest->exec("CREATE DATABASE [$name]");
                     $pdoTest = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -674,7 +674,7 @@ if ($dbType === 'mysql') {
     $pass = $dbPass;
 } elseif ($dbType === 'mssql') {
     $port = $dbPort ?: '1433';
-    $dsn = "sqlsrv:Server=$dbHost,$port;Database=$dbName";
+    $dsn = "sqlsrv:Server=$dbHost,$port;Database=$dbName;TrustServerCertificate=true";
     $user = $dbUser;
     $pass = $dbPass;
 } elseif ($dbType === 'sqlite') {
